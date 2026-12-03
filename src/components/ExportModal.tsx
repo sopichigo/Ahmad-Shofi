@@ -1,18 +1,23 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { 
   Download, 
   X, 
   CheckCircle2, 
   Sparkles, 
-  Film, 
-  Share2, 
-  Copy, 
-  Settings2, 
-  Clock, 
-  FileVideo,
-  Play
+  Share2,
+  AlertCircle
 } from 'lucide-react';
-import { AspectRatio, CaptionSegment, VideoClip } from '../types/editor';
+import {
+  AspectRatio,
+  AudioTrack,
+  CaptionSegment,
+  CaptionStyle,
+  FilterPreset,
+  ReframeMode,
+  VideoClip,
+  VideoOverlayClip,
+} from '../types/editor';
+import { exportEditedVideo } from '../utils/videoExporter';
 
 interface ExportModalProps {
   isOpen: boolean;
@@ -22,6 +27,14 @@ interface ExportModalProps {
   aspectRatio: AspectRatio;
   clips: VideoClip[];
   captions: CaptionSegment[];
+  overlays?: VideoOverlayClip[];
+  audioTracks?: AudioTrack[];
+  audioDuckingEnabled?: boolean;
+  reframeMode?: ReframeMode;
+  activeFilter?: FilterPreset;
+  activeCaptionStyle?: CaptionStyle;
+  captionFontFamily?: string;
+  captionColor?: string;
 }
 
 export const ExportModal: React.FC<ExportModalProps> = ({
@@ -32,61 +45,127 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   aspectRatio,
   clips,
   captions,
+  overlays = [],
+  audioTracks = [],
+  audioDuckingEnabled = true,
+  reframeMode = 'center-speaker',
+  activeFilter = 'none',
+  activeCaptionStyle = 'hormozi-yellow',
+  captionFontFamily = '',
+  captionColor = '#FFDE00',
 }) => {
   const [resolution, setResolution] = useState<'1080p' | '720p' | '4k'>('1080p');
-  const [fps, setFps] = useState<60 | 30>(60);
+  const [fps, setFps] = useState<60 | 30>(30);
   const [burnCaptions, setBurnCaptions] = useState(true);
   const [isExporting, setIsExporting] = useState(false);
   const [progress, setProgress] = useState(0);
   const [currentRenderFrame, setCurrentRenderFrame] = useState(0);
   const [isCompleted, setIsCompleted] = useState(false);
   const [downloadBlobUrl, setDownloadBlobUrl] = useState<string | null>(null);
+  const [exportedExt, setExportedExt] = useState<'mp4' | 'webm'>('mp4');
+  const [exportedSizeMb, setExportedSizeMb] = useState<string | null>(null);
+  const [exportError, setExportError] = useState<string | null>(null);
   const [copiedLink, setCopiedLink] = useState(false);
+  const abortControllerRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     if (!isOpen) {
+      abortControllerRef.current?.abort();
+      abortControllerRef.current = null;
       setIsExporting(false);
       setProgress(0);
+      setCurrentRenderFrame(0);
       setIsCompleted(false);
-      setDownloadBlobUrl(null);
+      setExportError(null);
+      setExportedSizeMb(null);
+      setDownloadBlobUrl((prev) => {
+        if (prev && prev.startsWith('blob:')) {
+          URL.revokeObjectURL(prev);
+        }
+        return null;
+      });
     }
   }, [isOpen]);
 
+  useEffect(() => {
+    return () => {
+      if (downloadBlobUrl && downloadBlobUrl.startsWith('blob:')) {
+        URL.revokeObjectURL(downloadBlobUrl);
+      }
+    };
+  }, [downloadBlobUrl]);
+
   if (!isOpen) return null;
 
-  const totalFrames = Math.floor(duration * fps);
+  const totalFrames = Math.max(1, Math.floor(duration * fps));
 
-  const handleStartExport = () => {
+  const handleStartExport = async () => {
+    if (clips.length === 0) {
+      setExportError('Timeline masih kosong. Unggah atau tambahkan klip video terlebih dahulu sebelum ekspor.');
+      return;
+    }
+
+    abortControllerRef.current?.abort();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
+    setExportError(null);
     setIsExporting(true);
     setProgress(0);
     setCurrentRenderFrame(0);
     setIsCompleted(false);
+    setDownloadBlobUrl((prev) => {
+      if (prev && prev.startsWith('blob:')) URL.revokeObjectURL(prev);
+      return null;
+    });
 
-    // Fast, progressive rendering pipeline
-    const interval = setInterval(() => {
-      setProgress((prev) => {
-        const next = prev + Math.floor(Math.random() * 8) + 4;
-        if (next >= 100) {
-          clearInterval(interval);
-          setCurrentRenderFrame(totalFrames);
-          setIsCompleted(true);
-          setIsExporting(false);
-
-          // Generate simulated downloadable file
-          const dummyVideoContent = `data:video/mp4;base64,AAAAIGZ0eXBpc29tAAACAGlzb21pc28yYXZjMW1wNDEAAAAIZnJlZQAAACxtZGF0...`;
-          setDownloadBlobUrl(dummyVideoContent);
-          return 100;
-        }
-        setCurrentRenderFrame(Math.floor((next / 100) * totalFrames));
-        return next;
+    try {
+      const result = await exportEditedVideo({
+        clips,
+        captions,
+        overlays,
+        audioTracks,
+        audioDuckingEnabled,
+        aspectRatio,
+        reframeMode,
+        activeFilter,
+        activeCaptionStyle,
+        captionFontFamily,
+        captionColor,
+        resolution,
+        fps,
+        burnCaptions,
+        signal: controller.signal,
+        onProgress: (pct, frame) => {
+          setProgress(pct);
+          setCurrentRenderFrame(frame);
+        },
       });
-    }, 120);
+
+      const blobUrl = URL.createObjectURL(result.blob);
+      setDownloadBlobUrl(blobUrl);
+      setExportedExt(result.extension);
+      setExportedSizeMb((result.blob.size / (1024 * 1024)).toFixed(2));
+      setIsCompleted(true);
+    } catch (err: any) {
+      if (controller.signal.aborted) return;
+      setExportError(err?.message || 'Gagal mengekspor video. Silakan coba lagi.');
+    } finally {
+      setIsExporting(false);
+    }
   };
 
   const handleDownload = () => {
+    if (!downloadBlobUrl) {
+      setExportError('File hasil render tidak ditemukan. Silakan ekspor ulang.');
+      setIsCompleted(false);
+      return;
+    }
+    const safeTitle = (videoTitle || 'ClipCraft_Video').replace(/[^a-zA-Z0-9_-]/g, '_');
+    const safeRatio = aspectRatio.replace(':', '_');
     const a = document.createElement('a');
-    a.href = downloadBlobUrl || '#';
-    a.download = `${videoTitle.replace(/[^a-zA-Z0-9_-]/g, '_')}_${resolution}_${aspectRatio}.mp4`;
+    a.href = downloadBlobUrl;
+    a.download = `${safeTitle}_${resolution}_${safeRatio}.${exportedExt}`;
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
@@ -108,7 +187,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
               <Download className="w-4 h-4" />
             </div>
             <div>
-              <h3 className="text-sm font-bold text-white">Ekspor Video CapCut Pro</h3>
+              <h3 className="text-sm font-bold text-[#ffffff]">Ekspor Video</h3>
               <p className="text-[11px] text-slate-400">Siap posting ke TikTok, Shorts, dan Instagram Reels</p>
             </div>
           </div>
@@ -137,9 +216,16 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                   </div>
                 </div>
                 <div className="px-2.5 py-1 rounded bg-purple-500/20 text-purple-300 border border-purple-500/30 text-[11px] font-bold">
-                  MP4
+                  VIDEO
                 </div>
               </div>
+
+              {exportError && (
+                <div className="p-3 rounded-xl bg-red-950/40 border border-red-500/40 flex items-start gap-2 text-xs text-red-200">
+                  <AlertCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+                  <span>{exportError}</span>
+                </div>
+              )}
 
               {/* Resolution Setting */}
               <div className="space-y-1.5">
@@ -150,7 +236,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                   {[
                     { id: '720p', name: '720p HD', desc: 'Ukuran Ringan' },
                     { id: '1080p', name: '1080p FHD', desc: 'Rekomendasi' },
-                    { id: '4k', name: '4K Ultra', desc: 'Kualitas Maksimal' },
+                    { id: '4k', name: '1440p QHD', desc: 'Kualitas Tajam' },
                   ].map((res) => (
                     <button
                       key={res.id}
@@ -215,7 +301,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
               <div className="flex items-center justify-between text-xs text-slate-400 pt-1">
                 <span>Estimasi Ukuran File:</span>
                 <span className="font-mono text-purple-300 font-bold">
-                  {resolution === '4k' ? '~42.5 MB' : resolution === '1080p' ? '~14.8 MB' : '~7.2 MB'}
+                  {resolution === '4k' ? '~24–45 MB' : resolution === '1080p' ? '~8–18 MB' : '~4–9 MB'}
                 </span>
               </div>
             </>
@@ -233,7 +319,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
               <div>
                 <h4 className="text-base font-bold text-white">Merender Klip Video...</h4>
                 <p className="text-xs text-slate-400 mt-1">
-                  Menerapkan subtitle animasi, transisi visual, dan penyesuaian audio ducking.
+                  Merekam video, filter, audio, dan subtitle secara real-time. Harap tunggu hingga selesai.
                 </p>
               </div>
 
@@ -250,6 +336,13 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                   <span>Frame {currentRenderFrame} / {totalFrames}</span>
                 </div>
               </div>
+
+              <button
+                onClick={() => abortControllerRef.current?.abort()}
+                className="px-4 py-1.5 rounded-lg bg-[#1b1e2f] hover:bg-[#24283e] text-slate-300 text-xs font-medium border border-[#2b3048] transition-colors cursor-pointer"
+              >
+                Batalkan Render
+              </button>
             </div>
           ) : (
             /* Success / Completed Screen */
@@ -261,7 +354,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
               <div>
                 <h4 className="text-base font-bold text-white">Video Berhasil Diekspor!</h4>
                 <p className="text-xs text-slate-400 mt-1">
-                  Format {aspectRatio} siap dipublikasikan ke TikTok, YouTube Shorts, atau Reels.
+                  Format {aspectRatio} ({exportedExt.toUpperCase()}{exportedSizeMb ? ` • ${exportedSizeMb} MB` : ''}) siap diunduh dan dipublikasikan.
                 </p>
               </div>
 
@@ -271,7 +364,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                   className="w-full py-3 bg-gradient-to-r from-purple-600 via-indigo-600 to-cyan-500 hover:from-purple-500 hover:to-cyan-400 text-white rounded-xl text-xs font-bold shadow-lg shadow-purple-600/30 flex items-center justify-center gap-2 transition-all hover:scale-[1.02] cursor-pointer"
                 >
                   <Download className="w-4 h-4" />
-                  <span>Unduh Video Sekarang (MP4)</span>
+                  <span>Unduh Video Sekarang ({exportedExt.toUpperCase()})</span>
                 </button>
 
                 <button
@@ -297,7 +390,8 @@ export const ExportModal: React.FC<ExportModalProps> = ({
             </button>
             <button
               onClick={handleStartExport}
-              className="px-5 py-2 bg-gradient-to-r from-purple-600 to-indigo-600 hover:from-purple-500 hover:to-indigo-500 text-white rounded-lg text-xs font-bold shadow-lg shadow-purple-600/25 transition-all cursor-pointer"
+              disabled={clips.length === 0}
+              className="px-5 py-2 bg-gradient-to-r from-purple-600 to-indigo-600 hover:from-purple-500 hover:to-indigo-500 disabled:opacity-40 text-white rounded-lg text-xs font-bold shadow-lg shadow-purple-600/25 transition-all cursor-pointer"
             >
               Mulai Ekspor
             </button>

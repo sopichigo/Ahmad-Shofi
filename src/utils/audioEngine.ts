@@ -9,8 +9,10 @@ class AudioEngine {
   private masterGain: GainNode | null = null;
   private isPlayingBgm = false;
   private currentGenre: string = 'none';
-  private duckInterval: number | null = null;
   private loopTimer: number | null = null;
+  private customAudioEl: HTMLAudioElement | null = null;
+  private customMediaSource: MediaElementAudioSourceNode | null = null;
+  private customSrc: string = '';
 
   public init() {
     if (!this.ctx) {
@@ -294,12 +296,91 @@ class AudioEngine {
     scheduleLoop();
   }
 
+  public async playCustomTrack(
+    src: string,
+    startSec: number = 0,
+    volume: number = 65,
+    startPlaying: boolean = true
+  ) {
+    this.init();
+    if (!this.ctx || !this.bgmGain) return;
+
+    // Stop any synthesized loop before starting custom audio
+    if (this.loopTimer) {
+      clearTimeout(this.loopTimer);
+      this.loopTimer = null;
+    }
+
+    if (!this.customAudioEl) {
+      const audio = new Audio();
+      audio.loop = true;
+      audio.crossOrigin = 'anonymous';
+      audio.preload = 'auto';
+      this.customMediaSource = this.ctx.createMediaElementSource(audio);
+      this.customMediaSource.connect(this.bgmGain);
+      this.customAudioEl = audio;
+    }
+
+    this.setBgmVolume(volume);
+
+    if (this.customSrc !== src) {
+      this.customSrc = src;
+      this.customAudioEl.src = src;
+      this.customAudioEl.load();
+    }
+
+    const seekTarget = () => {
+      if (!this.customAudioEl) return;
+      const dur = this.customAudioEl.duration;
+      if (Number.isFinite(dur) && dur > 0) {
+        this.customAudioEl.currentTime = Math.max(0, startSec % dur);
+      } else {
+        this.customAudioEl.currentTime = Math.max(0, startSec);
+      }
+    };
+
+    if (this.customAudioEl.readyState >= 1) {
+      seekTarget();
+    } else {
+      this.customAudioEl.onloadedmetadata = () => {
+        seekTarget();
+      };
+    }
+
+    if (startPlaying) {
+      this.isPlayingBgm = true;
+      this.currentGenre = 'custom';
+      try {
+        await this.customAudioEl.play();
+      } catch {
+        this.isPlayingBgm = false;
+      }
+    }
+  }
+
+  public seekCustomTrack(timeSec: number) {
+    if (!this.customAudioEl || !this.customSrc) return;
+    const dur = this.customAudioEl.duration;
+    if (Number.isFinite(dur) && dur > 0) {
+      this.customAudioEl.currentTime = Math.max(0, timeSec % dur);
+    }
+  }
+
+  public isCustomPlaying(src?: string): boolean {
+    if (!this.customAudioEl) return false;
+    if (src && this.customSrc !== src) return false;
+    return !this.customAudioEl.paused;
+  }
+
   public stopBgm() {
     this.isPlayingBgm = false;
     this.currentGenre = 'none';
     if (this.loopTimer) {
       clearTimeout(this.loopTimer);
       this.loopTimer = null;
+    }
+    if (this.customAudioEl && !this.customAudioEl.paused) {
+      this.customAudioEl.pause();
     }
   }
 }
